@@ -549,3 +549,42 @@ def test_export_writes_nothing_to_data_dir(export_client):
         headers=ADMIN_HEADERS,
     )
     assert sorted(p.name for p in export_client.data_dir.iterdir()) == before
+
+
+# --------------------------------------------------------------------------
+# Cross-site requests: browsers re-send cached Basic Auth credentials, so a
+# correct credential isn't enough for a state-changing request.
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("headers", "allowed"),
+    [
+        ({"Sec-Fetch-Site": "cross-site"}, False),
+        ({"Sec-Fetch-Site": "same-site"}, False),
+        ({"Sec-Fetch-Site": "same-origin", "Origin": "http://localhost"}, True),
+        ({"Origin": "https://evil.example"}, False),
+        ({"Origin": "null"}, False),
+        ({"Origin": "http://localhost"}, True),
+        ({}, True),
+    ],
+)
+@pytest.mark.parametrize("path", ["/admin/live/stop", "/remote/theme"])
+def test_state_changes_must_come_from_our_own_pages(client, path, headers, allowed):
+    _start_session(client)
+    res = client.post(path, headers={**ADMIN_HEADERS, **headers})
+    assert (res.status_code != 403) is allowed
+    if not allowed:
+        assert live_session.read_session(client.data_dir).theme == "dark"
+
+
+def test_cross_site_navigation_to_admin_still_works(client):
+    res = client.get("/remote/", headers={**ADMIN_HEADERS, "Sec-Fetch-Site": "cross-site"})
+    assert res.status_code == 200
+    assert res.headers["Content-Security-Policy"] == "frame-ancestors 'none'"
+
+
+def test_non_ascii_password(client, monkeypatch):
+    assert client.get("/remote/", headers=_auth("admin", "fel-lösen")).status_code == 401
+    monkeypatch.setattr(admin_app, "ADMIN_PASSWORD", "rätt-lösen")
+    assert client.get("/remote/", headers=_auth("admin", "rätt-lösen")).status_code == 200

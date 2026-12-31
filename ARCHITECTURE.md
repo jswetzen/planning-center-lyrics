@@ -121,7 +121,7 @@ Two independent-looking but coupled pieces of state:
 
 All four mutating routes (`/admin/regenerate`, `/admin/open`, `/admin/close`, and the
 scheduler's own tick) go through a single `threading.Lock` (`admin_app._lock`) —
-`app.run(threaded=True)` means each HTTP request is its own thread, running concurrently with
+waitress serves each HTTP request from a pool of 16 threads, running concurrently with
 the scheduler's background thread, and all of them touch the same on-disk files. The public
 `/` route only reads `current/index.html` and isn't part of this locking — a regenerate/open/
 close racing a request can at worst serve the version of the file from just before or just
@@ -501,26 +501,22 @@ proxy. That's an accepted tradeoff here: the content this whole app protects is 
 lyrics, not sensitive data, so the admin UI needing to be reachable from outside the LAN mattered
 more than keeping a second layer of network-level isolation on top of the password.
 
-### Known gap: no CSRF protection, and why that's tied to Basic Auth
+### Cross-site requests
 
-There are 17 state-changing `POST` routes (open/close the public site, start/stop a projection
-session, take Planning Center control, edit automation rules) and **no CSRF tokens**. Basic Auth
-provides no defence here: browsers attach cached credentials to any request aimed at that origin,
-including a cross-site form POST from an attacker's page. An admin who is logged in and then
-visits a hostile page could have the public site toggled, a session stopped, or LIVE control
-taken mid-service. The app is internet-exposed (Traefik), so this isn't purely theoretical —
-it's accepted for now because the blast radius is a lyrics site, not because it's safe.
+Browsers attach cached Basic Auth credentials to any request aimed at the origin, including a
+form POST from an attacker's page. `_require_auth` therefore refuses state-changing requests to
+`/admin` and `/remote` that a browser marks as coming from another site: `Sec-Fetch-Site` where
+the browser sends it, otherwise `Origin` against `Host`. Clients that send neither, such as curl,
+pass. The reverse proxy must keep the original `Host` header.
 
-This can't be fixed cleanly *without* moving off Basic Auth: a CSRF token has to be bound to a
-session, and Basic Auth has no session to bind to. So the natural fix is a **cookie-based
-login**, which would land three things at once:
+### Known gap: no logout and one role
 
-1. `SameSite=Lax` session cookies, which browsers simply don't send on cross-site POSTs —
-   removing the whole class — plus per-form tokens for defence in depth.
-2. A **logout**, which Basic Auth cannot offer. This matters most for the remote: it's meant to
-   run on a volunteer's phone, which currently keeps the credential indefinitely with no
-   revocation short of changing the password for everyone.
-3. The `/admin` vs `/remote` privilege split, which cookies can express on one origin and Basic
+A **cookie-based login** would add two things that Basic Auth cannot offer:
+
+1. A **logout**. This matters most for the remote: it's meant to run on a volunteer's phone,
+   which keeps the credential indefinitely with no revocation short of changing the password for
+   everyone.
+2. The `/admin` vs `/remote` privilege split, which cookies can express on one origin and Basic
    Auth cannot (see above).
 
 The cost is real: a `SECRET_KEY` that must survive restarts (mint it into `DATA_DIR` alongside

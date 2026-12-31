@@ -77,9 +77,11 @@ from datetime import datetime, timezone
 from html import escape
 from pathlib import Path
 from typing import Optional
+from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
 from dotenv import load_dotenv
+from waitress import serve
 from flask import Blueprint, Flask, Response, redirect, request, send_file, url_for
 
 import live_routes
@@ -127,7 +129,7 @@ SESSION = build_session(os.environ.get("PLANNING_CENTER_APP_ID") or "", os.envir
 RULE_STORE = RuleStore(DATA_DIR)
 
 # Guards every mutation of state.txt/open_plan.json/rules.json/current/index.html:
-# app.run(..., threaded=True) means each HTTP request runs on its own thread
+# waitress serves requests from a thread pool, so each HTTP request runs on its own thread
 # concurrently with the background scheduler thread, and all of them touch
 # this same on-disk state.
 _lock = threading.Lock()
@@ -171,15 +173,43 @@ def _require_auth():
         return Response(
             "Authentication required.", 401, {"WWW-Authenticate": 'Basic realm="admin"'}
         )
+    if request.method not in ("GET", "HEAD", "OPTIONS") and not _is_same_origin():
+        return Response("Cross-site request refused.", 403)
+
+
+def _is_same_origin() -> bool:
+    """Whether a browser sent this request from one of our own pages.
+
+    Browsers attach cached Basic Auth credentials to cross-site form posts,
+    so the credential alone doesn't prove the operator meant it. Neither
+    header can be set by a page; clients that send neither (curl) aren't
+    browsers and carry no cached credentials.
+    """
+    fetch_site = request.headers.get("Sec-Fetch-Site")
+    if fetch_site is not None:
+        return fetch_site in ("same-origin", "none")
+    origin = request.headers.get("Origin")
+    return origin is None or urlsplit(origin).netloc == request.host
+
+
+@app.after_request
+def _security_headers(response: Response) -> Response:
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["Referrer-Policy"] = "same-origin"
+    if request.path.startswith(("/admin", "/remote")):
+        response.headers["Content-Security-Policy"] = "frame-ancestors 'none'"
+        response.headers["Cache-Control"] = "no-store"
+    return response
 
 
 def _is_admin(auth) -> bool:
     """Constant-time check of a credential against ADMIN_USERNAME/PASSWORD."""
     if not auth or not ADMIN_PASSWORD:
         return False
-    return secrets.compare_digest(auth.username or "", ADMIN_USERNAME) and secrets.compare_digest(
-        auth.password or "", ADMIN_PASSWORD
-    )
+    # Compared as bytes: compare_digest raises on non-ASCII str.
+    return secrets.compare_digest(
+        (auth.username or "").encode(), ADMIN_USERNAME.encode()
+    ) and secrets.compare_digest((auth.password or "").encode(), ADMIN_PASSWORD.encode())
 
 
 @app.route("/healthz")
@@ -944,7 +974,17 @@ def main(argv: Optional[list[str]] = None) -> int:
     threading.Thread(target=_scheduler_loop, args=(DATA_DIR, SCHEDULER_POLL_SECONDS), daemon=True).start()
 
     print(f"\nPublic site: http://localhost:{args.port}/\nAdmin UI:    http://localhost:{args.port}/admin\n")
-    app.run(host=args.host, port=args.port, threaded=True)
+    # The thread and connection counts leave room for a congregation's phones
+    # polling /live while a few requests wait on Planning Center.
+    serve(
+        app,
+        host=args.host,
+        port=args.port,
+        threads=16,
+        connection_limit=1000,
+        asyncore_use_poll=True,
+        ident=None,
+    )
     return 0
 
 

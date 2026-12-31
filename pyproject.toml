@@ -10,6 +10,7 @@ dependencies = [
     "python-dotenv>=1.2.2",
     "python-pptx>=1.0.2",
     "requests>=2.34.2",
+    "waitress>=3.0.2",
 ]
 
 # `pco_client` (src/pco_client/) is the only real package here -- everything
